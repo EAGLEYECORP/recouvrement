@@ -25,6 +25,8 @@ function createApp({ db, loans, scheduler, provider, stripe, stripeEvents, webho
     });
   }
 
+  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  app.set('trust proxy', 1); // derrière le proxy HTTPS de l'hébergeur
   app.use(express.json({ limit: '20kb' }));
   app.use(express.static(path.join(__dirname, '..', 'public')));
 

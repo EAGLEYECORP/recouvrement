@@ -40,6 +40,15 @@ public/                 interface web (HTML/CSS/JS sans framework)
 test/                   tests (node:test)
 ```
 
+## Mise en ligne
+
+Le dépôt contient un `Dockerfile` et un `railway.json`, qui marchent aussi sur Render ou Fly.io.
+
+- **Volume persistant** : montez-en un (sur `/data`, ou n'importe où sur Railway via `RAILWAY_VOLUME_MOUNT_PATH`). Sinon les comptes et les prêts sont perdus à chaque redéploiement.
+- **Démo publique, argent fictif** : `DEMO_MODE=1` sans clé Stripe.
+- **Vrais virements** : `STRIPE_SECRET_KEY` (live), `STRIPE_WEBHOOK_SECRET`, `APP_URL=https://votre-domaine`, sans `DEMO_MODE`.
+- **Une seule instance** : le planificateur tourne dans le processus et SQLite est local.
+
 ## Vrais virements avec Stripe Connect
 
 Définissez `STRIPE_SECRET_KEY` (voir `.env.example`) et l'application passe du simulateur à Stripe.
