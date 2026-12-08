@@ -1,21 +1,43 @@
 const express = require('express');
 const path = require('node:path');
 const { hashPassword, verifyPassword, newToken } = require('./auth');
-const { AppError } = require('./loans');
+const { AppError } = require('./errors');
 
-function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
+function createApp({ db, loans, scheduler, provider, stripe, stripeEvents, webhookSecret, baseUrl, enableDemo = false }) {
   const app = express();
+
+  // Webhook Stripe : corps brut obligatoire pour vérifier la signature (avant express.json)
+  if (stripe && stripeEvents) {
+    app.post('/api/stripe/webhook', express.raw({ type: 'application/json', limit: '1mb' }), async (req, res) => {
+      let event;
+      try {
+        event = stripe.webhooks.constructEvent(req.body, req.get('stripe-signature'), webhookSecret);
+      } catch (e) {
+        return res.status(400).send(`Signature invalide : ${e.message}`);
+      }
+      try {
+        await stripeEvents.handleEvent(event);
+        res.json({ received: true });
+      } catch (e) {
+        console.error('[webhook]', event.type, e);
+        res.status(500).json({ error: 'traitement impossible' }); // Stripe réessaiera
+      }
+    });
+  }
+
   app.use(express.json({ limit: '20kb' }));
   app.use(express.static(path.join(__dirname, '..', 'public')));
 
-  const wrap = (fn) => (req, res, next) => {
+  const wrap = (fn) => async (req, res, next) => {
     try {
-      const out = fn(req, res);
+      const out = await fn(req, res);
       if (out !== undefined) res.json(out);
     } catch (e) {
       next(e);
     }
   };
+
+  const ctx = (req) => ({ baseUrl: baseUrl || `${req.protocol}://${req.get('host')}` });
 
   function auth(req, _res, next) {
     const token = (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
@@ -23,6 +45,7 @@ function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
                                      WHERE s.token = ?`).get(token);
     if (!row) return next(new AppError(401, 'Veuillez vous connecter.'));
     req.user = row;
+    req.token = token;
     next();
   }
 
@@ -34,7 +57,7 @@ function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
 
   // ---------- authentification
   app.post('/api/register', wrap((req) => {
-    const name = String(req.body.name || '').trim();
+    const name = String(req.body.name || '').trim().slice(0, 60);
     const email = String(req.body.email || '').trim().toLowerCase();
     const password = String(req.body.password || '');
     if (!name) throw new AppError(400, 'Le prénom est requis.');
@@ -44,7 +67,6 @@ function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
     const { lastInsertRowid } = db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)')
       .run(name, email, hashPassword(password));
     const id = Number(lastInsertRowid);
-    // Rattacher les prêts reçus avant l'inscription
     db.prepare('UPDATE loans SET borrower_id = ? WHERE borrower_email = ? AND borrower_id IS NULL').run(id, email);
     return { token: startSession(id), user: { id, name, email } };
   }));
@@ -59,22 +81,41 @@ function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
   }));
 
   app.post('/api/logout', auth, wrap((req) => {
-    db.prepare('DELETE FROM sessions WHERE token = ?').run(req.get('authorization').replace(/^Bearer\s+/i, ''));
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
     return { ok: true };
   }));
 
-  app.get('/api/me', auth, wrap((req) => ({
+  app.get('/api/me', auth, wrap(async (req) => ({
     user: req.user,
-    account: loans.getAccount(req.user.id),
+    account: await provider.getAccount(req.user, { fresh: req.query.fresh === '1' }),
+    provider: provider.name,
     demo: enableDemo,
   })));
 
   // ---------- compte bancaire
-  app.post('/api/account', auth, wrap((req) => loans.linkBankAccount(req.user.id, req.body)));
+  app.post('/api/account', auth, wrap(async (req) => {
+    if (provider.kind !== 'form') throw new AppError(400, 'Utilisez la configuration Stripe.');
+    await provider.linkAccount(req.user, req.body);
+    return provider.getAccount(req.user);
+  }));
+  app.post('/api/account/onboarding', auth, wrap((req) => {
+    if (provider.kind !== 'hosted') throw new AppError(400, 'Non disponible.');
+    return provider.onboardingLink(req.user, ctx(req));
+  }));
+  app.post('/api/account/mandate', auth, wrap((req) => {
+    if (provider.kind !== 'hosted') throw new AppError(400, 'Non disponible.');
+    return provider.mandateLink(req.user, ctx(req));
+  }));
+  app.post('/api/stripe/return', auth, wrap(async (req) => {
+    if (!stripeEvents) throw new AppError(400, 'Non disponible.');
+    const id = String(req.body.session_id || '');
+    if (!/^cs_[A-Za-z0-9_]+$/.test(id)) throw new AppError(400, 'Session invalide.');
+    return stripeEvents.syncCheckoutSession(id, req.user.id);
+  }));
 
   // ---------- prêts
   app.get('/api/loans', auth, wrap((req) => loans.listLoans(req.user.id)));
-  app.post('/api/loans', auth, wrap((req) => loans.createLoan(req.user.id, req.body)));
+  app.post('/api/loans', auth, wrap((req) => loans.createLoan(req.user.id, req.body, ctx(req))));
   app.get('/api/loans/:id', auth, wrap((req) => loans.getLoan(req.params.id, req.user.id)));
   app.post('/api/loans/:id/accept', auth, wrap((req) => loans.acceptLoan(req.user.id, req.params.id)));
   app.post('/api/loans/:id/decline', auth, wrap((req) => loans.declineLoan(req.user.id, req.params.id)));
@@ -92,23 +133,27 @@ function createApp({ db, loans, scheduler, enableDemo = false, provider }) {
 
   // ---------- outils de démonstration (désactivés en production)
   if (enableDemo) {
-    // Simule l'arrivée d'une date : lance le planificateur comme si on était ce jour-là.
     app.post('/api/demo/run-scheduler', auth, wrap((req) => scheduler.runNow(req.body.date)));
-    app.post('/api/demo/balance', auth, wrap((req) => {
-      const acc = db.prepare('SELECT provider_ref FROM bank_accounts WHERE user_id = ?').get(req.user.id);
-      if (!acc) throw new AppError(400, 'Aucun compte relié.');
-      provider.setBalance(acc.provider_ref, Math.max(0, Math.round(Number(req.body.balance_cents) || 0)));
-      return loans.getAccount(req.user.id);
-    }));
+    if (provider.setBalance) {
+      app.post('/api/demo/balance', auth, wrap((req) => {
+        provider.setBalance(req.user.id, Math.max(0, Math.round(Number(req.body.balance_cents) || 0)));
+        return provider.getAccount(req.user);
+      }));
+    }
   }
 
   app.use('/api', (_req, _res, next) => next(new AppError(404, 'Route inconnue.')));
 
   // eslint-disable-next-line no-unused-vars
   app.use((err, _req, res, _next) => {
-    const status = err.status || (err.type === 'entity.parse.failed' ? 400 : 500);
+    let status = err.status || (err.type === 'entity.parse.failed' ? 400 : 500);
+    let message = err.message;
+    if (err.type?.startsWith?.('Stripe')) { // erreur renvoyée par Stripe
+      status = err.statusCode && err.statusCode < 500 ? 402 : 502;
+      message = `Stripe : ${err.message}`;
+    }
     if (status >= 500) console.error(err);
-    res.status(status).json({ error: status >= 500 ? 'Erreur interne.' : err.message });
+    res.status(status).json({ error: status === 500 ? 'Erreur interne.' : message });
   });
 
   return app;

@@ -5,13 +5,15 @@
  */
 function createScheduler(loans, { intervalMs = 60_000, clock, logger = console } = {}) {
   let timer = null;
+  let running = null; // évite deux passages simultanés
 
-  function tick() {
+  async function tick() {
     try {
-      const r = loans.runDueRepayments();
+      const r = await loans.runDueRepayments();
       if (r.processed) {
-        const ok = r.results.filter((x) => x.ok).length;
-        logger.log(`[planificateur] ${r.date} : ${r.processed} prêt(s) à échéance, ${ok} remboursé(s).`);
+        const ok = r.results.filter((x) => x.status === 'succeeded').length;
+        const pending = r.results.filter((x) => x.status === 'processing').length;
+        logger.log(`[planificateur] ${r.date} : ${r.processed} prêt(s) à échéance, ${ok} remboursé(s), ${pending} en cours.`);
       }
       return r;
     } catch (e) {
@@ -20,11 +22,17 @@ function createScheduler(loans, { intervalMs = 60_000, clock, logger = console }
     }
   }
 
+  function exclusive(fn) {
+    const run = (running || Promise.resolve()).then(fn, fn);
+    running = run.finally(() => { if (running === run) running = null; });
+    return run;
+  }
+
   return {
     start() {
       if (!timer) {
-        tick();
-        timer = setInterval(tick, intervalMs);
+        exclusive(tick);
+        timer = setInterval(() => { if (!running) exclusive(tick); }, intervalMs);
         timer.unref?.();
       }
     },
@@ -36,10 +44,12 @@ function createScheduler(loans, { intervalMs = 60_000, clock, logger = console }
     runNow(date) {
       if (date && clock) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw Object.assign(new Error('Date invalide.'), { status: 400 });
-        clock.set(date);
-        try { return tick(); } finally { clock.set(null); }
+        return exclusive(async () => {
+          clock.set(date);
+          try { return await tick(); } finally { clock.set(null); }
+        });
       }
-      return tick();
+      return exclusive(tick);
     },
   };
 }
