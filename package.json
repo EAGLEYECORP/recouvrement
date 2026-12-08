@@ -1,0 +1,19 @@
+{
+  "name": "recouvrement-amical",
+  "version": "1.0.0",
+  "description": "Prêts entre amis avec remboursement automatique à l'échéance",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning src/index.js",
+    "dev": "node --no-warnings=ExperimentalWarning --watch src/index.js",
+    "test": "node --no-warnings=ExperimentalWarning --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "express": "^5.3.0"
+  }
+}
