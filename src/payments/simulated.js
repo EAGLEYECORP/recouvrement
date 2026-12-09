@@ -4,7 +4,7 @@ const { AppError } = require('../errors');
 
 /**
  * Prestataire de paiement SIMULÉ (développement / démo).
- * Les soldes sont tenus dans SQLite ; tout est instantané.
+ * Les soldes sont tenus dans la base Postgres ; tout est instantané.
  *
  * Interface commune des prestataires (voir aussi stripe.js) :
  *   name, kind ('form' | 'hosted')
