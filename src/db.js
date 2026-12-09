@@ -122,15 +122,17 @@ function wrap(queryFn, close) {
  * openDb({ dir })     -> PGlite persistant dans un dossier
  * openDb()            -> PGlite en mémoire (tests)
  */
-async function openDb({ url, dir } = {}) {
+async function openDb({ url, dir, max = 5 } = {}) {
   let db;
   if (url) {
     const { Pool } = require('pg');
     const local = /localhost|127\.0\.0\.1/.test(url);
-    const pool = new Pool({ connectionString: url, max: 5, ssl: local ? false : { rejectUnauthorized: false } });
+    const pool = new Pool({ connectionString: url, max, ssl: local ? false : { rejectUnauthorized: false } });
     db = wrap((sql, params) => pool.query(sql, params), () => pool.end());
   } else {
-    const { PGlite } = require('@electric-sql/pglite');
+    // Nom dynamique : les bundlers serverless n'embarquent pas PGlite (dev/tests uniquement)
+    const pgliteModule = '@electric-sql/pglite';
+    const { PGlite } = require(pgliteModule);
     const lite = dir ? new PGlite(dir) : new PGlite();
     await lite.waitReady;
     db = wrap(async (sql, params) => {
