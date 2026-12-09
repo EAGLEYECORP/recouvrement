@@ -1,34 +1,42 @@
-const { DatabaseSync } = require('node:sqlite');
-const fs = require('node:fs');
-const path = require('node:path');
+/**
+ * Accès base de données — PostgreSQL.
+ *   • Production : DATABASE_URL (ex. Supabase) via `pg`.
+ *   • Développement / tests : PGlite (vrai Postgres en WebAssembly), en mémoire ou dans un dossier.
+ *
+ * Interface : db.all(sql, params), db.get(sql, params), db.run(sql, params) -> { changes, row }
+ * Les requêtes peuvent utiliser `?` comme marqueur de paramètre (converti en $1, $2…).
+ */
+
+// Horodatage texte UTC « YYYY-MM-DD HH:MM:SS » (format attendu par l'interface)
+const NOW = `to_char(now() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS')`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   name TEXT NOT NULL,
   email TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
-  user_id INTEGER NOT NULL REFERENCES users(id),
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
 
--- Compte bancaire relié par un utilisateur (référence opaque chez le prestataire de paiement)
+-- Compte bancaire relié (prestataire simulé)
 CREATE TABLE IF NOT EXISTS bank_accounts (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL UNIQUE REFERENCES users(id),
   holder TEXT NOT NULL,
   iban_masked TEXT NOT NULL,
   provider_ref TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
 
 CREATE TABLE IF NOT EXISTS loans (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   lender_id INTEGER NOT NULL REFERENCES users(id),
   borrower_email TEXT NOT NULL,
   borrower_id INTEGER REFERENCES users(id),
@@ -40,37 +48,38 @@ CREATE TABLE IF NOT EXISTS loans (
   -- awaiting_deposit | pending_borrower | disbursing | active | repayment_processing
   -- | late | repaid | cancelled | declined
   status TEXT NOT NULL,
-  deposit_ref TEXT,        -- PSP : paiement du dépôt (ex. PaymentIntent Stripe)
-  deposit_charge TEXT,     -- PSP : charge du dépôt (source des virements)
-  deposit_session TEXT,    -- PSP : session de paiement hébergée
-  repayment_ref TEXT,      -- PSP : prélèvement de remboursement en cours
+  deposit_ref TEXT,
+  deposit_charge TEXT,
+  deposit_session TEXT,
+  repayment_ref TEXT,
   mandate_accepted_at TEXT,
   disbursed_at TEXT,
   repaid_at TEXT,
   last_attempt_date TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
+CREATE INDEX IF NOT EXISTS loans_borrower_email ON loans (borrower_email);
+CREATE INDEX IF NOT EXISTS loans_status_due ON loans (status, due_date);
 
 CREATE TABLE IF NOT EXISTS transactions (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   loan_id INTEGER NOT NULL REFERENCES loans(id),
-  -- deposit | disbursement | repayment | refund | failed_repayment
   type TEXT NOT NULL,
   amount_cents INTEGER NOT NULL,
   detail TEXT,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
 
 CREATE TABLE IF NOT EXISTS notifications (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  id SERIAL PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id),
   message TEXT NOT NULL,
   read INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT ${NOW}
 );
 
--- Profil Stripe d'un utilisateur : compte Connect (recevoir) + client/mandat SEPA (payer)
+-- Profil Stripe : compte Connect (recevoir) + client/mandat SEPA (payer)
 CREATE TABLE IF NOT EXISTS stripe_profiles (
   user_id INTEGER PRIMARY KEY REFERENCES users(id),
   account_id TEXT,
@@ -79,7 +88,7 @@ CREATE TABLE IF NOT EXISTS stripe_profiles (
   iban_masked TEXT
 );
 
--- Comptes du prestataire de paiement SIMULÉ (remplacé par un vrai PSP en production)
+-- Comptes du prestataire SIMULÉ (démo)
 CREATE TABLE IF NOT EXISTS sim_accounts (
   ref TEXT PRIMARY KEY,
   iban TEXT NOT NULL,
@@ -87,30 +96,51 @@ CREATE TABLE IF NOT EXISTS sim_accounts (
 );
 `;
 
-function openDb(file) {
-  if (file && file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
-  const db = new DatabaseSync(file || ':memory:');
-  db.exec('PRAGMA foreign_keys = ON;');
-  db.exec(SCHEMA);
-  // Migration légère pour les bases créées avec la première version
-  const cols = db.prepare('PRAGMA table_info(loans)').all().map((c) => c.name);
-  for (const c of ['deposit_ref', 'deposit_charge', 'deposit_session', 'repayment_ref']) {
-    if (!cols.includes(c)) db.exec(`ALTER TABLE loans ADD COLUMN ${c} TEXT`);
+/** Convertit les `?` en `$1, $2…` (aucune de nos requêtes ne contient de `?` littéral). */
+function toPg(sql) {
+  let i = 0;
+  return sql.replace(/\?/g, () => `$${++i}`);
+}
+
+function wrap(queryFn, close) {
+  const query = (sql, params = []) => queryFn(toPg(sql), params);
+  return {
+    NOW,
+    async all(sql, params) { return (await query(sql, params)).rows; },
+    async get(sql, params) { return (await query(sql, params)).rows[0]; },
+    async run(sql, params) {
+      const r = await query(sql, params);
+      return { changes: r.rowCount ?? r.affectedRows ?? 0, row: r.rows?.[0] };
+    },
+    async exec(sql) { return queryFn(sql); },
+    close,
+  };
+}
+
+/**
+ * openDb({ url })     -> Postgres distant (pool `pg`)
+ * openDb({ dir })     -> PGlite persistant dans un dossier
+ * openDb()            -> PGlite en mémoire (tests)
+ */
+async function openDb({ url, dir } = {}) {
+  let db;
+  if (url) {
+    const { Pool } = require('pg');
+    const local = /localhost|127\.0\.0\.1/.test(url);
+    const pool = new Pool({ connectionString: url, max: 5, ssl: local ? false : { rejectUnauthorized: false } });
+    db = wrap((sql, params) => pool.query(sql, params), () => pool.end());
+  } else {
+    const { PGlite } = require('@electric-sql/pglite');
+    const lite = dir ? new PGlite(dir) : new PGlite();
+    await lite.waitReady;
+    db = wrap(async (sql, params) => {
+      if (!params) { await lite.exec(sql); return { rows: [], rowCount: 0 }; }
+      const r = await lite.query(sql, params);
+      return { rows: r.rows, rowCount: r.affectedRows ?? 0 };
+    }, () => lite.close());
   }
+  await db.exec(SCHEMA);
   return db;
 }
 
-/** Exécute fn dans une transaction SQLite (tout ou rien). */
-function tx(db, fn) {
-  db.exec('BEGIN');
-  try {
-    const r = fn();
-    db.exec('COMMIT');
-    return r;
-  } catch (e) {
-    db.exec('ROLLBACK');
-    throw e;
-  }
-}
-
-module.exports = { openDb, tx };
+module.exports = { openDb, NOW };

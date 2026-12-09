@@ -19,11 +19,13 @@ const { AppError } = require('../errors');
  * webhook rejoué ne peut pas déplacer l'argent deux fois.
  */
 function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_000 } = {}) {
-  const profile = (userId) => db.prepare('SELECT * FROM stripe_profiles WHERE user_id = ?').get(userId) || {};
-  const upsert = (userId, fields) => {
-    db.prepare('INSERT OR IGNORE INTO stripe_profiles (user_id) VALUES (?)').run(userId);
+  const FIELDS = ['account_id', 'customer_id', 'payment_method_id', 'iban_masked'];
+  const profile = async (userId) => (await db.get('SELECT * FROM stripe_profiles WHERE user_id = ?', [userId])) || {};
+  const upsert = async (userId, fields) => {
+    await db.run('INSERT INTO stripe_profiles (user_id) VALUES (?) ON CONFLICT (user_id) DO NOTHING', [userId]);
     for (const [k, v] of Object.entries(fields)) {
-      db.prepare(`UPDATE stripe_profiles SET ${k} = ? WHERE user_id = ?`).run(v, userId);
+      if (!FIELDS.includes(k)) throw new Error(`champ inconnu ${k}`);
+      await db.run(`UPDATE stripe_profiles SET ${k} = ? WHERE user_id = ?`, [v, userId]);
     }
   };
 
@@ -37,18 +39,18 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
   }
 
   async function ensureCustomer(user) {
-    const p = profile(user.id);
+    const p = await profile(user.id);
     if (p.customer_id) return p.customer_id;
     const c = await stripe.customers.create(
       { email: user.email, name: user.name, metadata: { user_id: String(user.id) } },
       { idempotencyKey: `customer-${user.id}` },
     );
-    upsert(user.id, { customer_id: c.id });
+    await upsert(user.id, { customer_id: c.id });
     return c.id;
   }
 
   async function ensureConnectAccount(user) {
-    const p = profile(user.id);
+    const p = await profile(user.id);
     if (p.account_id) return p.account_id;
     const a = await stripe.accounts.create({
       type: 'express',
@@ -59,7 +61,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
       business_profile: { product_description: 'Remboursement de prêts entre amis' },
       metadata: { user_id: String(user.id) },
     }, { idempotencyKey: `account-${user.id}` });
-    upsert(user.id, { account_id: a.id });
+    await upsert(user.id, { account_id: a.id });
     return a.id;
   }
 
@@ -80,7 +82,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
     kind: 'hosted',
 
     async getAccount(user, { fresh = false } = {}) {
-      const p = profile(user.id);
+      const p = await profile(user.id);
       let canReceive = false;
       if (p.account_id) {
         const a = await retrieveAccount(p.account_id, fresh);
@@ -126,7 +128,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
       if (si.status !== 'succeeded') return;
       const pm = si.payment_method;
       const sepa = pm.sepa_debit || {};
-      upsert(userId, {
+      await upsert(userId, {
         payment_method_id: pm.id,
         iban_masked: sepa.last4 ? `${sepa.country || ''}•• •••• ${sepa.last4}` : null,
       });
@@ -173,7 +175,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
     },
 
     async disburse(loan, borrower) {
-      const { account_id: destination } = profile(borrower.id);
+      const { account_id: destination } = await profile(borrower.id);
       if (!destination) throw new AppError(400, "Le compte de réception n'est pas configuré.");
       await stripe.transfers.create({
         amount: loan.amount_cents,
@@ -193,7 +195,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
     },
 
     async collectRepayment(loan, borrower, { attempt }) {
-      const p = profile(borrower.id);
+      const p = await profile(borrower.id);
       if (!p.customer_id || !p.payment_method_id) return { status: 'failed', reason: 'Aucun mandat de prélèvement' };
       try {
         const pi = await stripe.paymentIntents.create({
@@ -223,7 +225,7 @@ function createStripeProvider(db, stripe, { country = 'FR', accountCacheMs = 30_
     },
 
     async payLender(loan, lender) {
-      const { account_id: destination } = profile(lender.id);
+      const { account_id: destination } = await profile(lender.id);
       if (!destination) throw new AppError(400, "Le prêteur n'a pas de compte de réception.");
       await stripe.transfers.create({
         amount: loan.amount_cents - loan.repaid_cents,

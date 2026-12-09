@@ -9,8 +9,8 @@ function createStripeEvents({ stripe, provider, loans }) {
     if (kind === 'deposit') {
       const loanId = Number(session.metadata.loan_id);
       const r = await provider.depositOutcome(session);
-      if (r.status === 'succeeded') loans.markDeposited(loanId, { ref: r.ref, charge: r.charge });
-      if (r.status === 'failed') loans.markDepositFailed(loanId, r.reason);
+      if (r.status === 'succeeded') await loans.markDeposited(loanId, { ref: r.ref, charge: r.charge });
+      if (r.status === 'failed') await loans.markDepositFailed(loanId, r.reason);
     }
   }
 
@@ -22,14 +22,14 @@ function createStripeEvents({ stripe, provider, loans }) {
       case 'checkout.session.expired':
         return handleCheckoutSession(obj);
       case 'checkout.session.async_payment_failed':
-        if (obj.metadata?.kind === 'deposit') loans.markDepositFailed(Number(obj.metadata.loan_id), 'Prélèvement refusé');
+        if (obj.metadata?.kind === 'deposit') await loans.markDepositFailed(Number(obj.metadata.loan_id), 'Prélèvement refusé');
         return;
       case 'payment_intent.succeeded':
         if (obj.metadata?.kind === 'repayment') await loans.completeRepayment(Number(obj.metadata.loan_id));
         return;
       case 'payment_intent.payment_failed':
         if (obj.metadata?.kind === 'repayment') {
-          loans.failRepayment(Number(obj.metadata.loan_id), obj.last_payment_error?.message || 'Prélèvement refusé');
+          await loans.failRepayment(Number(obj.metadata.loan_id), obj.last_payment_error?.message || 'Prélèvement refusé');
         }
         return;
       default:

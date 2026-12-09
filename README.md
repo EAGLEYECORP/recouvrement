@@ -10,7 +10,7 @@ Autres fonctions : remboursement anticipé, annulation par le prêteur (tant que
 
 ## Lancer
 
-Node.js ≥ 22.13 (utilise `node:sqlite`, aucune dépendance native).
+Node.js ≥ 22. Base PostgreSQL : Supabase en production, PGlite automatique en local.
 
 ```bash
 npm install
@@ -18,7 +18,7 @@ npm start          # http://localhost:3000
 npm test
 ```
 
-Variables : `PORT`, `DB_FILE` (par défaut `data/recouvrement.db`), `SCHEDULER_MS` (intervalle du planificateur, 60 s), `NODE_ENV=production` (désactive le mode démo).
+Variables : `PORT`, `DATABASE_URL`, `CRON_SECRET`, `SCHEDULER_MS` (intervalle du planificateur, 60 s), `NODE_ENV=production`, `DEMO_MODE`.
 
 ### Mode démo
 
@@ -40,14 +40,17 @@ public/                 interface web (HTML/CSS/JS sans framework)
 test/                   tests (node:test)
 ```
 
-## Mise en ligne
+## Mise en ligne (gratuite) : Render + Supabase
 
-Le dépôt contient un `Dockerfile` et un `railway.json`, qui marchent aussi sur Render ou Fly.io.
+- **Serveur** : Render, offre gratuite (`render.yaml`, déploiement en un clic : https://render.com/deploy?repo=https://github.com/eagleyecorp/recouvrement).
+- **Base de données** : Postgres Supabase, offre gratuite. `DATABASE_URL` = chaîne du **pooler en mode session** (port 5432, compatible IPv4). La connexion directe `db.<ref>.supabase.co` est en IPv6 seulement et ne marche pas depuis Render.
+- **Réveil** : Render endort les serveurs gratuits au bout de 15 minutes. Un job `pg_cron` de Supabase appelle `POST /api/cron/run` chaque heure, avec l'en-tête `x-cron-secret: $CRON_SECRET`. Ça réveille le serveur et lance les virements du jour. Ça garde aussi le projet Supabase actif.
+- **Démo publique** : `DEMO_MODE=1` sans clé Stripe, argent fictif.
+- **Vrais virements** : ajouter `STRIPE_SECRET_KEY` (live) et `STRIPE_WEBHOOK_SECRET`, puis retirer `DEMO_MODE`.
 
-- **Volume persistant** : montez-en un (sur `/data`, ou n'importe où sur Railway via `RAILWAY_VOLUME_MOUNT_PATH`). Sinon les comptes et les prêts sont perdus à chaque redéploiement.
-- **Démo publique, argent fictif** : `DEMO_MODE=1` sans clé Stripe.
-- **Vrais virements** : `STRIPE_SECRET_KEY` (live), `STRIPE_WEBHOOK_SECRET`, `APP_URL=https://votre-domaine`, sans `DEMO_MODE`.
-- **Une seule instance** : le planificateur tourne dans le processus et SQLite est local.
+En local, sans `DATABASE_URL`, l'application utilise PGlite (vrai Postgres en WebAssembly) dans `data/pglite`. Rien à installer.
+
+Un `Dockerfile` est aussi fourni pour les autres hébergeurs.
 
 ## Vrais virements avec Stripe Connect
 

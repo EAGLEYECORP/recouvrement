@@ -64,8 +64,8 @@ function fakeStripe() {
   return s;
 }
 
-function setup() {
-  const db = openDb(':memory:');
+async function setup() {
+  const db = await openDb();
   const stripe = fakeStripe();
   const provider = createStripeProvider(db, stripe);
   const clock = createClock();
@@ -73,12 +73,10 @@ function setup() {
   const loans = createLoanService(db, provider, { today: clock.today });
   const events = createStripeEvents({ stripe, provider, loans });
   const scheduler = createScheduler(loans, { clock, logger: { log() {}, error() {} } });
-  const addUser = (name, email) => {
-    const uid = Number(db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)').run(name, email, 'x:y').lastInsertRowid);
-    return db.prepare('SELECT id, name, email FROM users WHERE id = ?').get(uid);
-  };
-  const alice = addUser('Alice', 'alice@ex.fr');
-  const bob = addUser('Bob', 'bob@ex.fr');
+  const addUser = async (name, email) =>
+    (await db.run('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?) RETURNING id, name, email', [name, email, 'x:y'])).row;
+  const alice = await addUser('Alice', 'alice@ex.fr');
+  const bob = await addUser('Bob', 'bob@ex.fr');
 
   /** Simule un utilisateur qui termine l'onboarding Connect + le mandat SEPA. */
   async function onboard(user) {
@@ -105,7 +103,7 @@ function setup() {
 const named = (stripe, name) => stripe.calls.filter((c) => c.name === name);
 
 test('Stripe : parcours complet avec prélèvement SEPA asynchrone', async () => {
-  const { stripe, provider, loans, events, scheduler, clock, alice, bob, onboard, payDeposit } = setup();
+  const { stripe, provider, loans, events, scheduler, clock, alice, bob, onboard, payDeposit } = await setup();
 
   await assert.rejects(loans.createLoan(alice.id, { borrowerEmail: 'bob@ex.fr', amountCents: 20000, dueDate: '2026-12-20' }, { baseUrl: 'http://app' }), /relier/);
   await onboard(alice);
@@ -118,12 +116,12 @@ test('Stripe : parcours complet avec prélèvement SEPA asynchrone', async () =>
   assert.match(redirectUrl, /checkout\.stripe\.com/);
   const depositSession = named(stripe, 'checkout.sessions.create').find((c) => c.params.mode === 'payment');
   assert.equal(depositSession.params.line_items[0].price_data.unit_amount, 20000);
-  assert.deepEqual(loans.listLoans(bob.id), [], 'l’ami ne voit pas un prêt non payé');
+  assert.deepEqual(await loans.listLoans(bob.id), [], 'l’ami ne voit pas un prêt non payé');
 
   await payDeposit(loan.id);
   await payDeposit(loan.id); // webhook rejoué : sans effet
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'pending_borrower');
-  assert.equal(loans.getLoan(loan.id, alice.id).transactions.filter((t) => t.type === 'deposit').length, 1);
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'pending_borrower');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).transactions.filter((t) => t.type === 'deposit').length, 1);
 
   // 2. Acceptation -> Transfer vers le compte Connect de Bob
   await onboard(bob);
@@ -141,7 +139,7 @@ test('Stripe : parcours complet avec prélèvement SEPA asynchrone', async () =>
   assert.equal(pi.params.off_session, true);
   assert.deepEqual(pi.params.payment_method_types, ['sepa_debit']);
   assert.equal(pi.params.payment_method, `pm_${bob.id}`);
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'repayment_processing');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'repayment_processing');
 
   // 4. Webhook payment_intent.succeeded -> Transfer vers le prêteur
   const piObj = stripe.store.pis.get(pi.out.id);
@@ -151,11 +149,11 @@ test('Stripe : parcours complet avec prélèvement SEPA asynchrone', async () =>
   const payouts = named(stripe, 'transfers.create').filter((c) => c.params.metadata.kind === 'repayment_payout');
   assert.equal(payouts.length, 1);
   assert.equal(payouts[0].params.amount, 20000);
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'repaid');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'repaid');
 });
 
 test('Stripe : échec du prélèvement -> en retard, nouvel essai, réconciliation sans webhook', async () => {
-  const { stripe, loans, scheduler, clock, alice, bob, onboard, payDeposit } = setup();
+  const { stripe, loans, scheduler, clock, alice, bob, onboard, payDeposit } = await setup();
   await onboard(alice);
   await onboard(bob);
   const { loan } = await loans.createLoan(alice.id, { borrowerEmail: 'bob@ex.fr', amountCents: 5000, dueDate: '2026-12-10' }, { baseUrl: 'http://app' });
@@ -165,7 +163,7 @@ test('Stripe : échec du prélèvement -> en retard, nouvel essai, réconciliati
   clock.set('2026-12-10');
   stripe.nextRepaymentStatus = 'requires_payment_method';
   assert.equal((await scheduler.runNow()).results[0].status, 'failed');
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'late');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'late');
 
   clock.set('2026-12-11');
   stripe.nextRepaymentStatus = 'processing';
@@ -178,22 +176,22 @@ test('Stripe : échec du prélèvement -> en retard, nouvel essai, réconciliati
   stripe.store.pis.get(pis[1].out.id).status = 'succeeded';
   clock.set('2026-12-12');
   await scheduler.runNow();
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'repaid');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'repaid');
 });
 
 test('Stripe : refus de l’ami -> remboursement du dépôt', async () => {
-  const { stripe, loans, alice, bob, onboard, payDeposit } = setup();
+  const { stripe, loans, alice, bob, onboard, payDeposit } = await setup();
   await onboard(alice);
   const { loan } = await loans.createLoan(alice.id, { borrowerEmail: 'bob@ex.fr', amountCents: 5000, dueDate: '2027-01-10' }, { baseUrl: 'http://app' });
   await payDeposit(loan.id);
   await loans.declineLoan(bob.id, loan.id);
   const [refund] = named(stripe, 'refunds.create');
   assert.equal(refund.params.payment_intent, `pi_dep_${loan.id}`);
-  assert.equal(loans.getLoan(loan.id, alice.id).status, 'declined');
+  assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'declined');
 });
 
 test('Stripe : webhook HTTP signé (et signature invalide refusée)', async () => {
-  const { db, stripe, provider, loans, events, scheduler, alice, onboard } = setup();
+  const { db, stripe, provider, loans, events, scheduler, alice, onboard } = await setup();
   await onboard(alice);
   const { loan } = await loans.createLoan(alice.id, { borrowerEmail: 'bob@ex.fr', amountCents: 5000, dueDate: '2027-01-10' }, { baseUrl: 'http://app' });
   const cs = [...stripe.store.sessions.values()].find((x) => x.metadata?.loan_id === String(loan.id));
@@ -208,12 +206,12 @@ test('Stripe : webhook HTTP signé (et signature invalide refusée)', async () =
   try {
     const bad = await fetch(url, { method: 'POST', body: payload, headers: { 'content-type': 'application/json', 'stripe-signature': 't=1,v1=bad' } });
     assert.equal(bad.status, 400);
-    assert.equal(loans.getLoan(loan.id, alice.id).status, 'awaiting_deposit');
+    assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'awaiting_deposit');
 
     const header = stripe.webhooks.generateTestHeaderString({ payload, secret });
     const ok = await fetch(url, { method: 'POST', body: payload, headers: { 'content-type': 'application/json', 'stripe-signature': header } });
     assert.equal(ok.status, 200);
-    assert.equal(loans.getLoan(loan.id, alice.id).status, 'pending_borrower');
+    assert.equal((await loans.getLoan(loan.id, alice.id)).status, 'pending_borrower');
   } finally {
     server.close();
   }

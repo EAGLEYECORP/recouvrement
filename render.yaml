@@ -1,0 +1,25 @@
+# Blueprint Render : https://render.com/deploy?repo=https://github.com/eagleyecorp/recouvrement
+services:
+  - type: web
+    name: entre-potes
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      # Démo publique, argent fictif. À retirer quand les clés Stripe live sont en place.
+      - key: DEMO_MODE
+        value: "1"
+      # Postgres Supabase (chaîne de connexion du pooler, compatible IPv4)
+      - key: DATABASE_URL
+        sync: false
+      # Secret de la route /api/cron/run (réveil horaire du planificateur)
+      - key: CRON_SECRET
+        sync: false

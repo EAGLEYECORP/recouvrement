@@ -9,20 +9,20 @@ const { isValidIban } = require('../src/iban');
 const IBAN_A = 'FR7630006000011234567890189';
 const IBAN_B = 'DE89370400440532013000';
 
-function setup() {
-  const db = openDb(':memory:');
+async function setup() {
+  const db = await openDb();
   const provider = createSimulatedProvider(db, { startingBalanceCents: 50000 });
   const clock = createClock();
   clock.set('2026-12-08');
   const svc = createLoanService(db, provider, { today: clock.today });
-  const addUser = (name, email) =>
-    Number(db.prepare('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)').run(name, email, 'x:y').lastInsertRowid);
-  const alice = addUser('Alice', 'alice@ex.fr');
-  const bob = addUser('Bob', 'bob@ex.fr');
-  const user = (id) => db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const addUser = async (name, email) =>
+    (await db.run('INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?) RETURNING id', [name, email, 'x:y'])).row.id;
+  const alice = await addUser('Alice', 'alice@ex.fr');
+  const bob = await addUser('Bob', 'bob@ex.fr');
+  const user = (id) => db.get('SELECT * FROM users WHERE id = ?', [id]);
   const scheduler = createScheduler(svc, { clock, logger: { log() {}, error() {} } });
-  const link = (id, iban) => provider.linkAccount(user(id), { holder: user(id).name, iban });
-  const balance = async (id) => (await provider.getAccount(user(id))).balance_cents;
+  const link = async (id, iban) => { const u = await user(id); return provider.linkAccount(u, { holder: u.name, iban }); };
+  const balance = async (id) => (await provider.getAccount(await user(id))).balance_cents;
   const lend = async (body) => (await svc.createLoan(alice, { borrowerEmail: 'bob@ex.fr', ...body })).loan;
   return { db, svc, clock, alice, bob, provider, scheduler, link, balance, lend };
 }
@@ -34,7 +34,7 @@ test('validation IBAN', () => {
 });
 
 test('parcours complet : dépôt, acceptation, virement automatique à l’échéance', async () => {
-  const { svc, clock, alice, bob, scheduler, link, balance, lend } = setup();
+  const { svc, clock, alice, bob, scheduler, link, balance, lend } = await setup();
   await link(alice, IBAN_A);
 
   const loan = await lend({ amountCents: 20000, dueDate: '2026-12-20' });
@@ -58,35 +58,35 @@ test('parcours complet : dépôt, acceptation, virement automatique à l’éch�
   assert.equal(r.results[0].status, 'succeeded');
   assert.equal(await balance(bob), 50000);
   assert.equal(await balance(alice), 50000);
-  assert.equal(svc.getLoan(loan.id, alice).status, 'repaid');
+  assert.equal((await svc.getLoan(loan.id, alice)).status, 'repaid');
 
   clock.set('2026-12-21');
   assert.equal((await scheduler.runNow()).processed, 0, 'jamais prélevé deux fois');
 });
 
 test('provision insuffisante : en retard puis nouvel essai le lendemain', async () => {
-  const { svc, clock, alice, bob, provider, scheduler, link, balance, lend } = setup();
+  const { svc, clock, alice, bob, provider, scheduler, link, balance, lend } = await setup();
   await link(alice, IBAN_A);
   await link(bob, IBAN_B);
   const loan = await lend({ amountCents: 10000, dueDate: '2026-12-10' });
   await svc.acceptLoan(bob, loan.id);
-  provider.setBalance(bob, 5000);
+  await provider.setBalance(bob, 5000);
 
   clock.set('2026-12-10');
   assert.equal((await scheduler.runNow()).results[0].status, 'failed');
-  assert.equal(svc.getLoan(loan.id, alice).status, 'late');
+  assert.equal((await svc.getLoan(loan.id, alice)).status, 'late');
   assert.equal((await scheduler.runNow()).processed, 0, 'une seule tentative par jour');
 
-  provider.setBalance(bob, 15000);
+  await provider.setBalance(bob, 15000);
   clock.set('2026-12-11');
   assert.equal((await scheduler.runNow()).results[0].status, 'succeeded');
-  assert.equal(svc.getLoan(loan.id, bob).status, 'repaid');
+  assert.equal((await svc.getLoan(loan.id, bob)).status, 'repaid');
   assert.equal(await balance(alice), 50000);
   assert.equal(await balance(bob), 5000);
 });
 
 test('annulation / refus restituent le dépôt au prêteur', async () => {
-  const { svc, alice, bob, link, balance, lend } = setup();
+  const { svc, alice, bob, link, balance, lend } = await setup();
   await link(alice, IBAN_A);
   const l1 = await lend({ amountCents: 10000, dueDate: '2027-01-01' });
   const l2 = await lend({ amountCents: 5000, dueDate: '2027-01-01' });
@@ -98,7 +98,7 @@ test('annulation / refus restituent le dépôt au prêteur', async () => {
 });
 
 test('double clic sur « accepter » : un seul versement', async () => {
-  const { svc, bob, alice, link, balance, lend } = setup();
+  const { svc, bob, alice, link, balance, lend } = await setup();
   await link(alice, IBAN_A);
   await link(bob, IBAN_B);
   const loan = await lend({ amountCents: 10000, dueDate: '2027-01-01' });
@@ -108,7 +108,7 @@ test('double clic sur « accepter » : un seul versement', async () => {
 });
 
 test('remboursement anticipé et contrôles d’accès', async () => {
-  const { svc, alice, bob, link, lend } = setup();
+  const { svc, alice, bob, link, lend } = await setup();
   await link(alice, IBAN_A);
   await link(bob, IBAN_B);
   const loan = await lend({ amountCents: 10000, dueDate: '2027-01-01' });
@@ -119,7 +119,7 @@ test('remboursement anticipé et contrôles d’accès', async () => {
 });
 
 test('validations à la création', async () => {
-  const { alice, link, balance, lend } = setup();
+  const { alice, link, balance, lend } = await setup();
   await link(alice, IBAN_A);
   const base = { amountCents: 1000, dueDate: '2027-01-01' };
   await assert.rejects(lend({ ...base, dueDate: '2026-12-08' }), /futur/);
