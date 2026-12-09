@@ -1,5 +1,8 @@
 // API Express servie par une fonction Netlify (une connexion Postgres par conteneur, réutilisée).
 const serverless = require('serverless-http');
+
+// Sans clé Stripe configurée dans Netlify : mode démo (argent fictif)
+if (!process.env.STRIPE_SECRET_KEY && !process.env.DEMO_MODE) process.env.DEMO_MODE = '1';
 const { buildRuntime } = require('../../src/runtime');
 
 let handlerPromise;

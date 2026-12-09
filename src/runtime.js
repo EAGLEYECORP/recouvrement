@@ -14,12 +14,14 @@ const { createApp } = require('./server');
  */
 async function buildRuntime({ serverless = false, env = process.env } = {}) {
   // « Production » dès qu'une base distante est configurée, ou NODE_ENV=production
-  const PROD = env.NODE_ENV === 'production' || Boolean(env.NETLIFY || env.DATABASE_URL);
+  // Netlify Database fournit NETLIFY_DB_URL automatiquement (aucun secret à copier)
+  const dbUrl = env.DATABASE_URL || env.NETLIFY_DB_URL;
+  const PROD = env.NODE_ENV === 'production' || Boolean(env.NETLIFY || dbUrl);
   const DEMO_FORCED = env.DEMO_MODE === '1';
 
-  if (PROD && !env.DATABASE_URL) throw new Error('DATABASE_URL est obligatoire en production (ex. Supabase).');
-  const db = await openDb(env.DATABASE_URL
-    ? { url: env.DATABASE_URL, max: serverless ? 1 : 5 }
+  if (PROD && !dbUrl) throw new Error('DATABASE_URL est obligatoire en production (ex. Supabase).');
+  const db = await openDb(dbUrl
+    ? { url: dbUrl, max: serverless ? 1 : 5 }
     : { dir: env.PGLITE_DIR || path.join(__dirname, '..', 'data', 'pglite') });
 
   const clock = createClock();

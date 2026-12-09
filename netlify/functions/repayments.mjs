@@ -5,6 +5,9 @@ const { buildRuntime } = require('../../src/runtime.js');
 
 let runtime;
 
+// Sans clé Stripe configurée dans Netlify : mode démo (argent fictif)
+if (!process.env.STRIPE_SECRET_KEY && !process.env.DEMO_MODE) process.env.DEMO_MODE = '1';
+
 export default async () => {
   runtime ??= await buildRuntime({ serverless: true });
   const result = await runtime.loans.runDueRepayments();
